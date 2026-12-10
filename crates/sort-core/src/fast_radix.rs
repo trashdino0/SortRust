@@ -12,7 +12,11 @@
 //! - [3] No internal clone: `sort` borrows `&mut [i32]` and allocates one
 //!   scratch buffer; [`fast_radix_sort_with_buf`] lets callers reuse it.
 //!   The other n-sized buffer is `arr` itself, reinterpreted as `[u32]`.
-//! - [4] 512-int scatter buffers per bucket (2 KiB) amortise random writes.
+//! - [4] 512-int scatter buffers per bucket (2 KiB) amortise random writes;
+//!   allocated per chunk inside the scatter task. Swept 64..1024 on this
+//!   box: 512 wins in this structure at 250 M; the persistent-buffer
+//!   variant in `fasterradix` preferred 256 but still lost to per-task
+//!   allocation there, so the buffers stay per-task.
 //! - [5] Chunk count `parallelism × 2`, clamped so chunks stay ≥ THRESHOLD.
 //! - [6] Single pre-scan builds all four global histograms + pass-0
 //!   per-chunk rows; globals are order-independent so they stay valid.
@@ -20,9 +24,10 @@
 //! - [8] Coarse 500 K threshold decides the chunk count (serial below it).
 //! - [9] Per-thread offset rows are cloned locally before the hot loop.
 //! - [10] Rust addition: on arrays past LLC, the scatter also counts the
-//!   next pass's byte into per-destination-chunk rows, so later passes skip
-//!   the full-array `count_pass` re-read. Below `FUSE_MIN_N` the count pass
-//!   is LLC-resident and cheaper, so the optimisation is disabled.
+//!   byte of the next *executed* pass into per-destination-chunk rows, so
+//!   later passes skip the full-array `count_pass` re-read — even across
+//!   uniform passes, which do not move data. Below `FUSE_MIN_N` the count
+//!   pass is LLC-resident and cheaper, so the optimisation is disabled.
 
 use rayon::prelude::*;
 
@@ -103,12 +108,11 @@ pub fn fast_radix_sort_with_buf(arr: &mut [i32], buf: &mut [u32]) {
 
     // Which passes will actually scatter? The last one can store un-biased
     // keys when it lands in `arr`, removing the final copy-back entirely.
-    let mut last_pass = None;
-    for (p, global) in g.iter().enumerate() {
-        if !global.contains(&n) {
-            last_pass = Some(p);
-        }
-    }
+    let executed: Vec<bool> = g.iter().map(|global| !global.contains(&n)).collect();
+    let Some(last_pass) = executed.iter().rposition(|&e| e) else {
+        // Every byte is uniform: all keys are equal and `arr` is untouched.
+        return;
+    };
 
     let mut live_in_arr = true;
     let mut live_biased = false; // arr starts as plain i32 bit patterns
@@ -117,16 +121,15 @@ pub fn fast_radix_sort_with_buf(arr: &mut [i32], buf: &mut [u32]) {
     for (pass, global) in g.iter().enumerate() {
         let shift = pass as u32 * BITS;
 
-        // [2] uniform skip. A fused histogram belongs to THIS pass; drop it
-        // so the next executed pass falls back to an explicit count.
-        if global.contains(&n) {
-            fused = None;
+        // [2] uniform skip. Any fused rows belong to the next executed pass
+        // and stay valid: a skipped pass does not move data.
+        if !executed[pass] {
             continue;
         }
 
         // Per-chunk histogram of the CURRENT array. Pass 0 comes from the
         // pre-scan; later passes normally come from the previous scatter's
-        // fused counting (L1-hot), with `count_pass` as the skip fallback.
+        // fused counting (L1-hot), with `count_pass` as the fallback.
         if pass > 0 {
             h0 = match fused.take() {
                 Some(rows) => rows,
@@ -155,12 +158,13 @@ pub fn fast_radix_sort_with_buf(arr: &mut [i32], buf: &mut [u32]) {
 
         let src_bias = if live_biased { 0 } else { BIAS };
         // Can this pass write the final un-biased result straight into arr?
-        let unbias = Some(pass) == last_pass && !live_in_arr;
-        // While writing this pass, count the next pass's byte into
-        // destination-chunk rows, so the next iteration needs no full re-read.
-        // Skipped passes never need rows of their own.
-        let next_shift = if fuse_enabled && pass + 1 < 4 && !g[pass + 1].contains(&n) {
-            Some(shift + BITS)
+        let unbias = pass == last_pass && !live_in_arr;
+        // While writing this pass, count the byte of the next pass that will
+        // actually execute, so it needs no full re-read.
+        let next_shift = if fuse_enabled {
+            (pass + 1..4)
+                .find(|&q| executed[q])
+                .map(|q| q as u32 * BITS)
         } else {
             None
         };
@@ -196,13 +200,12 @@ pub fn fast_radix_sort_with_buf(arr: &mut [i32], buf: &mut [u32]) {
     }
 
     // Odd number of executed passes: the live data sits in scratch, biased.
-    // (When the last pass lands in `arr` it already wrote un-biased keys.)
+    // When the last pass lands in `arr` it already wrote un-biased keys.
+    debug_assert!(!(live_in_arr && live_biased), "arr left biased");
     if !live_in_arr {
         keys.par_iter_mut()
             .zip(scratch.par_iter())
             .for_each(|(dst, &key)| *dst = key ^ BIAS);
-    } else if live_biased {
-        keys.par_iter_mut().for_each(|dst| *dst ^= BIAS);
     }
 }
 
@@ -292,8 +295,8 @@ fn count_pass(
 /// input to the biased key space; `unbias` reverses it during the flush so
 /// the final pass can write directly into `arr` ([1]).
 ///
-/// When `next_shift` is set, each flushed run also counts the *next* pass's
-/// byte into per-destination-chunk rows. Returning those rows lets the next
+/// When `next_shift` is set, each flushed run also counts that byte into
+/// per-destination-chunk rows. Returning those rows lets the next executed
 /// pass skip `count_pass`: the values are still hot in the scatter buffers.
 #[allow(clippy::too_many_arguments)]
 fn scatter(
@@ -576,5 +579,20 @@ mod tests {
         let mut scratch = vec![0u32; src.len()];
         fast_radix_sort_with_buf(&mut v, &mut scratch);
         assert_sorted_vs_std(&src, &v);
+    }
+
+    #[test]
+    fn fused_rows_carry_across_a_skipped_pass() {
+        // Bytes 0 and 2 vary, bytes 1 and 3 are uniform: passes 0 and 2 run,
+        // and pass 0's scatter must fuse-count byte 2 across the skipped
+        // pass 1 (data does not move during a skip, so the rows stay valid).
+        for n in [20_000usize, 600_000] {
+            let src: Vec<i32> = (0..n as i32)
+                .map(|i| ((i * 7) % 251) | (((i * 13) % 97) << 16))
+                .collect();
+            let mut v = src.clone();
+            fast_radix_sort(&mut v);
+            assert_sorted_vs_std(&src, &v);
+        }
     }
 }

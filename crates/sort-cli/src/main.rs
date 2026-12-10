@@ -13,9 +13,10 @@ use sha2::{Digest, Sha256};
 use std::time::Instant;
 
 use sort_core::{
-    bucket_sort, fast_radix_sort, fast_radix_sort_with_buf, insertion_sort, merge_sort,
-    non_parallel_timsort, parallel_radix_sort, parallel_radix_sort_optimized, parallel_timsort,
-    quicksort, radix16_sort, radix_sort,
+    bucket_sort, fast_radix_sort, fast_radix_sort_with_buf, faster_radix_sort,
+    faster_radix_sort_with_buf, insertion_sort, merge_sort, non_parallel_timsort,
+    parallel_radix_sort, parallel_radix_sort_optimized, parallel_timsort, quicksort, radix16_sort,
+    radix_sort,
 };
 
 #[global_allocator]
@@ -44,6 +45,7 @@ enum Algo {
     TimsortSerial,
     TimsortParallel,
     FastRadix,
+    FasterRadix,
     StdUnstable,
     StdStable,
     RayonParSort,
@@ -63,6 +65,7 @@ impl Algo {
             Algo::TimsortSerial => "timsort(serial)",
             Algo::TimsortParallel => "timsort(parallel)",
             Algo::FastRadix => "fast_radix(java-port)",
+            Algo::FasterRadix => "faster_radix(64-buf)",
             Algo::StdUnstable => "std_unstable(ref)",
             Algo::StdStable => "std_stable(ref)",
             Algo::RayonParSort => "rayon_par_sort(ref)",
@@ -77,7 +80,7 @@ impl Algo {
     }
 }
 
-const ALL: [Algo; 14] = [
+const ALL: [Algo; 15] = [
     Algo::Insertion,
     Algo::Bucket,
     Algo::Quick,
@@ -89,12 +92,13 @@ const ALL: [Algo; 14] = [
     Algo::TimsortSerial,
     Algo::TimsortParallel,
     Algo::FastRadix,
+    Algo::FasterRadix,
     Algo::StdUnstable,
     Algo::StdStable,
     Algo::RayonParSort,
 ];
 
-const FAST_DEFAULT: [Algo; 10] = [
+const FAST_DEFAULT: [Algo; 11] = [
     Algo::Radix,
     Algo::ParRadix,
     Algo::ParRadixOpt,
@@ -102,6 +106,7 @@ const FAST_DEFAULT: [Algo; 10] = [
     Algo::TimsortSerial,
     Algo::TimsortParallel,
     Algo::FastRadix,
+    Algo::FasterRadix,
     Algo::StdUnstable,
     Algo::StdStable,
     Algo::RayonParSort,
@@ -232,6 +237,11 @@ fn run_once(algo: Algo, v: Vec<i32>) -> Vec<i32> {
             fast_radix_sort(&mut w);
             w
         }
+        Algo::FasterRadix => {
+            let mut w = v;
+            faster_radix_sort(&mut w);
+            w
+        }
         Algo::StdUnstable => {
             let mut w = v;
             w.sort_unstable();
@@ -355,21 +365,28 @@ fn main() -> Result<()> {
     println!("{}", "-".repeat(70));
 
     for algo in algos {
-        // Reusable scratch for fast_radix ([3]): allocating 1 GB of zeros
-        // inside every timed run at 250 M inflates both mean and variance.
-        // The buffer is fully overwritten each pass, so reuse is sound.
-        let mut scratch: Vec<u32> = if algo == Algo::FastRadix {
+        // Reusable scratch for the fast radix family ([3]): allocating 1 GB
+        // of zeros inside every timed run at 250 M inflates both mean and
+        // variance. The buffer is fully overwritten each pass, so reuse is
+        // sound.
+        let mut scratch: Vec<u32> = if matches!(algo, Algo::FastRadix | Algo::FasterRadix) {
             vec![0u32; args.size]
         } else {
             Vec::new()
         };
         let mut run = |v: Vec<i32>| -> Vec<i32> {
-            if algo == Algo::FastRadix {
-                let mut w = v;
-                fast_radix_sort_with_buf(&mut w, &mut scratch);
-                w
-            } else {
-                run_once(algo, v)
+            match algo {
+                Algo::FastRadix => {
+                    let mut w = v;
+                    fast_radix_sort_with_buf(&mut w, &mut scratch);
+                    w
+                }
+                Algo::FasterRadix => {
+                    let mut w = v;
+                    faster_radix_sort_with_buf(&mut w, &mut scratch);
+                    w
+                }
+                _ => run_once(algo, v),
             }
         };
         // Warm-up outside the clock (also JIT/pool warm).

@@ -14,6 +14,7 @@
 
 pub mod bucket;
 pub mod fast_radix;
+pub mod fasterradix;
 pub mod insertion;
 pub mod merge;
 pub mod parallel_radix;
@@ -26,6 +27,9 @@ pub mod utils;
 
 pub use bucket::bucket_sort;
 pub use fast_radix::{fast_radix_sort, fast_radix_sort_with_buf};
+pub use fasterradix::{
+    fast_radix_sort as faster_radix_sort, fast_radix_sort_with_buf as faster_radix_sort_with_buf,
+};
 pub use insertion::insertion_sort;
 pub use merge::merge_sort;
 pub use parallel_radix::parallel_radix_sort;
